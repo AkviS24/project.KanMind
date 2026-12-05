@@ -195,3 +195,147 @@ async function deleteData(endpoint) {
         };
     }
 }
+
+/*
+ * Demo tab lifecycle:
+ * Every page instance under /kanmind/ registers its own lease. The Handler
+ * session cookie remains HttpOnly; only the CSRF token and lease UUID live
+ * in this page's memory.
+ */
+(() => {
+    const demoApiBase = '/permission-api/api/demo/';
+    const heartbeatIntervalMs = 30000;
+    let activeLease = null;
+
+    function isKanMindDemoPath() {
+        return window.location.pathname === '/kanmind'
+            || window.location.pathname.startsWith('/kanmind/');
+    }
+
+    function createLeaseForm(lease) {
+        return new URLSearchParams({
+            lease_id: lease.id,
+            csrfmiddlewaretoken: lease.csrfToken
+        });
+    }
+
+    async function postLeaseAction(endpoint, lease, keepalive = false) {
+        return fetch(`${demoApiBase}tabs/${endpoint}/`, {
+            method: 'POST',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            keepalive,
+            headers: {
+                'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'
+            },
+            body: createLeaseForm(lease)
+        });
+    }
+
+    function closeLease(lease) {
+        if (lease.closeSent || !lease.registered || !lease.csrfToken) {
+            return;
+        }
+
+        lease.closeSent = true;
+        const endpoint = `${demoApiBase}tabs/close/`;
+        const body = createLeaseForm(lease);
+        const queued = navigator.sendBeacon
+            && navigator.sendBeacon(endpoint, body);
+
+        if (!queued) {
+            postLeaseAction('close', lease, true).catch(() => {});
+        }
+    }
+
+    async function startLease(lease) {
+        try {
+            const csrfResponse = await fetch(`${demoApiBase}csrf/`, {
+                method: 'GET',
+                credentials: 'same-origin',
+                cache: 'no-store'
+            });
+
+            if (!csrfResponse.ok || lease.departed) {
+                return;
+            }
+
+            const csrfData = await csrfResponse.json();
+            if (!csrfData.csrfToken || lease.departed) {
+                return;
+            }
+
+            lease.csrfToken = csrfData.csrfToken;
+            const registerResponse = await postLeaseAction('register', lease);
+
+            if (!registerResponse.ok) {
+                return;
+            }
+
+            lease.registered = true;
+            if (lease.departed) {
+                closeLease(lease);
+                return;
+            }
+
+            lease.heartbeatTimer = window.setInterval(async () => {
+                if (lease.departed || !lease.registered) {
+                    return;
+                }
+
+                try {
+                    const response = await postLeaseAction('heartbeat', lease);
+                    if (response.status === 401 || response.status === 403
+                        || response.status === 404 || response.status === 409) {
+                        window.clearInterval(lease.heartbeatTimer);
+                        lease.registered = false;
+                    }
+                } catch {
+                    // Temporary network failures are handled by the next heartbeat.
+                }
+            }, heartbeatIntervalMs);
+        } catch {
+            // Demo lifecycle must never interfere with normal KanMind navigation.
+        }
+    }
+
+    function handlePageShow() {
+        if (!isKanMindDemoPath()) {
+            return;
+        }
+
+        if (activeLease && !activeLease.departed) {
+            return;
+        }
+
+        const lease = {
+            id: crypto.randomUUID(),
+            csrfToken: null,
+            registered: false,
+            closeSent: false,
+            departed: false,
+            heartbeatTimer: null
+        };
+
+        activeLease = lease;
+        startLease(lease);
+    }
+
+    function handlePageHide() {
+        if (!activeLease || activeLease.departed) {
+            return;
+        }
+
+        const lease = activeLease;
+        lease.departed = true;
+
+        if (lease.heartbeatTimer) {
+            window.clearInterval(lease.heartbeatTimer);
+        }
+
+        closeLease(lease);
+    }
+
+    window.addEventListener('pageshow', handlePageShow);
+    window.addEventListener('pagehide', handlePageHide);
+})();
